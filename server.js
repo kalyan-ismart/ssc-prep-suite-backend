@@ -13,6 +13,7 @@ const { createAiUsageLimiter } = require('./lib/aiUsageLimiter');
 const AiConcurrencyLease = require('./models/aiConcurrencyLease.model');
 const { createAiConcurrencyLeaseManager } = require('./lib/aiConcurrencyLease');
 const { getServerGeminiApiKey } = require('./lib/serverGeminiAccess');
+const { reportAiGuardFailure } = require('./lib/aiGuardDiagnostics');
 
 const dns = require('dns');
 
@@ -138,6 +139,7 @@ async function applyAiRateLimit(req, res, next, apiKey) {
       apiKey: `user:${req.auth.userId}`,
     });
   } catch (error) {
+    reportAiGuardFailure('quota-gateway', error);
     return res.status(error.status || 503).json({ error: 'AI service is temporarily unavailable.' });
   }
 
@@ -150,6 +152,7 @@ async function applyAiRateLimit(req, res, next, apiKey) {
   try {
     concurrency = await sharedAiConcurrency.acquire();
   } catch (error) {
+    reportAiGuardFailure('lease-gateway', error);
     return res.status(error.status || 503).json({ error: 'AI service is temporarily unavailable.' });
   }
   if (!concurrency.allowed) {
@@ -426,6 +429,7 @@ const requireAuthenticatedUser = createRequireAuthenticatedUser({
 function requireAiKeyAndRateLimit(req, res, next) {
   const apiKey = getServerGeminiApiKey();
   if (!apiKey) {
+    reportAiGuardFailure('provider-config', new Error());
     return res.status(503).json({ error: 'AI service is temporarily unavailable.' });
   }
   return requireAuthenticatedUser(req, res, () => applyAiRateLimit(req, res, next, apiKey));
