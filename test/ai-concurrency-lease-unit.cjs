@@ -1,6 +1,7 @@
 const assert = require('assert');
 const { createAiConcurrencyLeaseManager, STATE_ID } = require('../lib/aiConcurrencyLease');
 const RealLeaseModel = require('../models/aiConcurrencyLease.model');
+const { reportAiGuardFailure } = require('../lib/aiGuardDiagnostics');
 
 function createSharedStateModel(clock) {
   const state = { leases: [] };
@@ -30,6 +31,16 @@ function createSharedStateModel(clock) {
 }
 
 async function run() {
+  const previousError = console.error;
+  let diagnostic = '';
+  try {
+    console.error = (message) => { diagnostic = message; };
+    reportAiGuardFailure('lease', { name: 'MongoServerError', code: 13, message: 'private credential and database address' });
+  } finally {
+    console.error = previousError;
+  }
+  assert.strictEqual(diagnostic, '[AI_GUARD] lease: MongoServerError, code 13');
+  assert.doesNotMatch(diagnostic, /credential|database address/);
   const clock = { value: Date.parse('2026-12-23T00:00:00.000Z') };
   let sequence = 0;
   const sharedModel = createSharedStateModel(clock);
