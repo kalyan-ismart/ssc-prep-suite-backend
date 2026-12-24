@@ -10,6 +10,14 @@ const userSchema = new Schema({
     trim: true,
     minlength: 3
   },
+  passwordHash: {
+    type: String,
+    select: false,
+  },
+  sessions: [{
+    tokenHash: { type: String, required: true, select: false },
+    expiresAt: { type: Date, required: true },
+  }],
 }, {
   timestamps: true,
 });

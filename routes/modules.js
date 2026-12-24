@@ -1,8 +1,7 @@
-const router = require('express').Router();
+const express = require('express');
 const mongoose = require('mongoose');
-let Module = require('../models/module.model');
+const Module = require('../models/module.model');
 
-// Helper: Check if MongoDB is connected
 function requireDB(res) {
   if (mongoose.connection.readyState !== 1) {
     res.status(503).json({ error: 'Database connection offline. Please try again shortly.' });
@@ -11,130 +10,134 @@ function requireDB(res) {
   return true;
 }
 
-// Helper: Validate MongoDB ObjectId
 function isValidObjectId(id) {
   return mongoose.Types.ObjectId.isValid(id) && String(new mongoose.Types.ObjectId(id)) === id;
 }
 
-// Gets all modules
-router.route('/').get(async (req, res) => {
-  try {
-    if (mongoose.connection.readyState !== 1) {
-      return res.json([]);
-    }
-    const modules = await Module.find().sort({ date: -1 }).lean();
-    res.json(modules);
-  } catch (err) {
-    console.error('Error fetching modules:', err.message);
-    res.status(500).json({ error: 'Failed to fetch modules: ' + err.message });
-  }
-});
+function ownershipFilter(auth, id) {
+  const filter = auth?.isAdmin ? {} : { owner: auth?.userId };
+  if (id) filter._id = id;
+  return filter;
+}
 
-// Adds a new module
-router.route('/add').post(async (req, res) => {
-  try {
+function validateModuleInput(body = {}) {
+  const description = typeof body.description === 'string' ? body.description.trim() : '';
+  const duration = Number(body.duration);
+  const date = new Date(body.date);
+  if (!description || description.length > 5000) {
+    const error = new Error('Description is required and must be 5,000 characters or fewer.');
+    error.status = 400;
+    throw error;
+  }
+  if (!Number.isFinite(duration) || duration < 0 || duration > 24 * 60) {
+    const error = new Error('Duration must be between 0 and 1,440 minutes.');
+    error.status = 400;
+    throw error;
+  }
+  if (Number.isNaN(date.getTime())) {
+    const error = new Error('A valid date is required.');
+    error.status = 400;
+    throw error;
+  }
+  return { description, duration, date };
+}
+
+function createModulesRouter({ ModuleModel = Module } = {}) {
+  const router = express.Router();
+
+  router.get('/', async (req, res, next) => {
     if (!requireDB(res)) return;
-
-    const { username, description, duration, date } = req.body;
-
-    // Input validation
-    if (!username || !String(username).trim()) {
-      return res.status(400).json({ error: 'Username is required' });
+    try {
+      const modules = await ModuleModel.find(ownershipFilter(req.auth)).sort({ date: -1 }).lean();
+      return res.json(modules);
+    } catch (error) {
+      return next(error);
     }
-    if (!description || !String(description).trim()) {
-      return res.status(400).json({ error: 'Description is required' });
-    }
-    if (duration === undefined || duration === null || isNaN(Number(duration)) || Number(duration) < 0) {
-      return res.status(400).json({ error: 'Duration must be a valid positive number' });
-    }
-    if (!date || isNaN(new Date(date).getTime())) {
-      return res.status(400).json({ error: 'A valid date is required' });
-    }
+  });
 
-    const newModule = new Module({
-      username: String(username).trim(),
-      description: String(description).trim(),
-      duration: Number(duration),
-      date: new Date(date),
-    });
-
-    await newModule.save();
-    res.json('Module added!');
-  } catch (err) {
-    console.error('Error adding module:', err.message);
-    res.status(400).json({ error: 'Failed to add module: ' + err.message });
-  }
-});
-
-// Gets a single module by its id
-router.route('/:id').get(async (req, res) => {
-  try {
+  router.post('/add', async (req, res, next) => {
     if (!requireDB(res)) return;
-
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: 'Invalid module ID format' });
+    try {
+      const input = validateModuleInput(req.body);
+      if (!req.auth?.userId && !req.auth?.isAdmin) return res.status(401).json({ error: 'Authentication required.' });
+      const owner = req.auth.isAdmin && req.body?.owner && isValidObjectId(req.body.owner)
+        ? req.body.owner
+        : req.auth.userId;
+      if (!owner) return res.status(400).json({ error: 'An owner is required for new modules.' });
+      const module = await ModuleModel.create({
+        owner,
+        username: req.auth.isAdmin && typeof req.body?.username === 'string' ? req.body.username.trim() : req.auth.username,
+        ...input,
+      });
+      return res.status(201).json(module);
+    } catch (error) {
+      return next(error);
     }
+  });
 
-    const module = await Module.findById(req.params.id).lean();
-    if (!module) return res.status(404).json({ error: 'Module not found' });
-    res.json(module);
-  } catch (err) {
-    console.error('Error fetching module:', err.message);
-    res.status(500).json({ error: 'Failed to fetch module: ' + err.message });
-  }
-});
-
-// Deletes a single module by its id
-router.route('/:id').delete(async (req, res) => {
-  try {
+  router.get('/:id', async (req, res, next) => {
     if (!requireDB(res)) return;
-
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: 'Invalid module ID format' });
+    if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid module ID format.' });
+    try {
+      const module = await ModuleModel.findOne(ownershipFilter(req.auth, req.params.id)).lean();
+      if (!module) return res.status(404).json({ error: 'Module not found.' });
+      return res.json(module);
+    } catch (error) {
+      return next(error);
     }
+  });
 
-    const module = await Module.findByIdAndDelete(req.params.id);
-    if (!module) return res.status(404).json({ error: 'Module not found' });
-    res.json('Module deleted.');
-  } catch (err) {
-    console.error('Error deleting module:', err.message);
-    res.status(500).json({ error: 'Failed to delete module: ' + err.message });
-  }
-});
-
-// Updates a single module by its id
-router.route('/update/:id').post(async (req, res) => {
-  try {
+  router.delete('/:id', async (req, res, next) => {
     if (!requireDB(res)) return;
-
-    if (!isValidObjectId(req.params.id)) {
-      return res.status(400).json({ error: 'Invalid module ID format' });
+    if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid module ID format.' });
+    try {
+      const module = await ModuleModel.findOneAndDelete(ownershipFilter(req.auth, req.params.id));
+      if (!module) return res.status(404).json({ error: 'Module not found.' });
+      return res.status(204).end();
+    } catch (error) {
+      return next(error);
     }
+  });
 
-    const module = await Module.findById(req.params.id);
-    if (!module) return res.status(404).json({ error: 'Module not found' });
-
-    const { username, description, duration, date } = req.body;
-
-    // Input validation
-    if (!username || !String(username).trim()) {
-      return res.status(400).json({ error: 'Username is required' });
+  router.post('/update/:id', async (req, res, next) => {
+    if (!requireDB(res)) return;
+    if (!isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid module ID format.' });
+    try {
+      const input = validateModuleInput(req.body);
+      const module = await ModuleModel.findOneAndUpdate(
+        ownershipFilter(req.auth, req.params.id),
+        { $set: input },
+        { new: true, runValidators: true },
+      );
+      if (!module) return res.status(404).json({ error: 'Module not found.' });
+      return res.json(module);
+    } catch (error) {
+      return next(error);
     }
-    if (!description || !String(description).trim()) {
-      return res.status(400).json({ error: 'Description is required' });
+  });
+
+  // Legacy modules predate owner IDs. Only an admin key can explicitly assign
+  // one; normal users never receive access to an unowned legacy record.
+  router.post('/:id/owner', async (req, res, next) => {
+    if (!requireDB(res)) return;
+    if (!req.auth?.isAdmin) return res.status(403).json({ error: 'Administrator access required.' });
+    if (!isValidObjectId(req.params.id) || !isValidObjectId(req.body?.owner)) {
+      return res.status(400).json({ error: 'Valid module and owner IDs are required.' });
     }
+    try {
+      const module = await ModuleModel.findByIdAndUpdate(
+        req.params.id,
+        { $set: { owner: req.body.owner } },
+        { new: true, runValidators: true },
+      );
+      if (!module) return res.status(404).json({ error: 'Module not found.' });
+      return res.json(module);
+    } catch (error) {
+      return next(error);
+    }
+  });
 
-    module.username = String(username).trim();
-    module.description = String(description).trim();
-    module.duration = Number(duration) || 0;
-    module.date = date ? new Date(date) : new Date();
+  return router;
+}
 
-    await module.save();
-    res.json('Module updated!');
-  } catch (err) {
-    console.error('Error updating module:', err.message);
-    res.status(400).json({ error: 'Failed to update module: ' + err.message });
-  }
-});
-
-module.exports = router;
+module.exports = { createModulesRouter, isValidObjectId, ownershipFilter, validateModuleInput };

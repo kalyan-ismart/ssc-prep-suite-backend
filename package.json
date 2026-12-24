@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node test/auth-unit.cjs && node test/server-gemini-access-unit.cjs && node test/ai-usage-limiter-unit.cjs && node test/ai-concurrency-lease-unit.cjs && node test/security-smoke.cjs",
     "start": "node server.js"
   },
   "keywords": [],
@@ -14,7 +14,7 @@
   "dependencies": {
     "cors": "^2.8.6",
     "debug": "4.3.4",
-    "express": "^4.22.2",
-    "mongoose": "^8.18.0"
+    "express": "^5.3.0",
+    "mongoose": "^9.13.6"
   }
 }
