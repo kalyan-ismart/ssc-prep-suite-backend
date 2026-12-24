@@ -1,5 +1,6 @@
 const assert = require('assert');
 const { createAiConcurrencyLeaseManager, STATE_ID } = require('../lib/aiConcurrencyLease');
+const RealLeaseModel = require('../models/aiConcurrencyLease.model');
 
 function createSharedStateModel(clock) {
   const state = { leases: [] };
@@ -51,6 +52,21 @@ async function run() {
 
   clock.value += 3000;
   assert.strictEqual((await firstServer.acquire()).allowed, true, 'expired abandoned leases must not hold capacity');
+
+  // Exercise Mongoose's real query construction: mocks alone do not enforce
+  // its update-pipeline opt-in. No database connection is required.
+  const mongooseCompatible = createAiConcurrencyLeaseManager({
+    StateModel: {
+      async updateOne() { return { acknowledged: true }; },
+      async findOneAndUpdate(filter, pipeline, queryOptions) {
+        const query = RealLeaseModel.findOneAndUpdate(filter, pipeline, queryOptions);
+        assert.ok(Array.isArray(query.getUpdate()));
+        return { _id: STATE_ID };
+      },
+    },
+    isDatabaseReady: () => true,
+  });
+  assert.strictEqual((await mongooseCompatible.acquire()).allowed, true, 'lease claim must be accepted by the installed Mongoose version');
 
   const failClosed = createAiConcurrencyLeaseManager({
     StateModel: sharedModel,
