@@ -386,7 +386,7 @@ const { createAuthRouter } = require('./routes/auth');
 
 const User = require('./models/user.model');
 
-const { createRequireAuthenticatedUser } = require('./lib/auth');
+const { authenticateThen, createRequireAuthenticatedUser } = require('./lib/auth');
 
 const usersRouter = require('./routes/users');
 
@@ -432,7 +432,7 @@ function requireAiKeyAndRateLimit(req, res, next) {
     reportAiGuardFailure('provider-config', new Error());
     return res.status(503).json({ error: 'AI service is temporarily unavailable.' });
   }
-  return requireAuthenticatedUser(req, res, () => applyAiRateLimit(req, res, next, apiKey));
+  return authenticateThen(requireAuthenticatedUser, req, res, next, () => applyAiRateLimit(req, res, next, apiKey));
 }
 
 app.use(['/api/flow', '/api/chat'], requireAiKeyAndRateLimit);

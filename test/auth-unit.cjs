@@ -1,5 +1,6 @@
 const assert = require('assert');
 const {
+  authenticateThen,
   createRequireAuthenticatedUser,
   createSession,
   getBearerToken,
@@ -10,6 +11,8 @@ const {
   validatePassword,
   verifyPassword,
 } = require('../lib/auth');
+const User = require('../models/user.model');
+const { findUserForLogin } = require('../routes/auth');
 const { isValidObjectId, ownershipFilter, validateModuleInput } = require('../routes/modules');
 
 function response() {
@@ -62,6 +65,53 @@ async function run() {
   assert.ok(nextCalled);
   assert.strictEqual(req.auth.userId, fakeUser._id);
   assert.deepStrictEqual(receivedQuery.sessions.$elemMatch.tokenHash, session.tokenHash);
+
+  // Exercise Mongoose's actual projection construction without connecting to a database.
+  const originalFindOne = User.collection.findOne;
+  let projection;
+  User.collection.findOne = async (_query, options) => {
+    projection = options.projection;
+    return fakeUser;
+  };
+  try {
+    const databaseMiddleware = createRequireAuthenticatedUser({ User, isDatabaseReady: () => true });
+    const databaseReq = { headers: { authorization: `Bearer ${session.token}` } };
+    let databaseNext = false;
+    await databaseMiddleware(databaseReq, response(), (error) => {
+      if (error) throw error;
+      databaseNext = true;
+    });
+    assert.ok(databaseNext);
+    assert.strictEqual(databaseReq.auth.userId, fakeUser._id);
+    assert.deepStrictEqual(projection, { _id: 1, username: 1, 'sessions.tokenHash': 1, 'sessions.expiresAt': 1 });
+
+    const loginUser = await findUserForLogin(User, fakeUser.username);
+    assert.ok(!projection || projection['sessions.tokenHash'] !== 0);
+    assert.strictEqual(loginUser.sessions[0].tokenHash, session.tokenHash);
+  } finally {
+    User.collection.findOne = originalFindOne;
+  }
+
+  const missingSessionResponse = response();
+  const missingSessionAuth = createRequireAuthenticatedUser({
+    User: { findOne: () => ({ select: async () => ({ ...fakeUser, sessions: [] }) }) },
+    isDatabaseReady: () => true,
+  });
+  await missingSessionAuth({ headers: { authorization: `Bearer ${session.token}` } }, missingSessionResponse,
+    () => assert.fail('An absent session must not authenticate'));
+  assert.strictEqual(missingSessionResponse.statusCode, 401);
+
+  const authError = new Error('database unavailable');
+  let forwardedError;
+  let continued = false;
+  await authenticateThen((_req, _res, next) => next(authError), {}, response(),
+    (error) => { forwardedError = error; }, () => { continued = true; });
+  assert.strictEqual(forwardedError, authError);
+  assert.strictEqual(continued, false);
+  await authenticateThen((_req, _res, next) => next(), {}, response(),
+    (error) => { forwardedError = error; }, () => { continued = true; });
+  assert.match(forwardedError.message, /did not establish a user/);
+  assert.strictEqual(continued, false);
 
   const missingTokenResponse = response();
   await middleware({ headers: {} }, missingTokenResponse, () => {});

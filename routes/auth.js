@@ -19,6 +19,10 @@ function publicUser(user) {
   return { id: String(user._id), username: user.username };
 }
 
+function findUserForLogin(UserModel, username) {
+  return UserModel.findOne({ username }).select('+passwordHash +sessions.tokenHash');
+}
+
 function createAuthRouter(requireAuthenticatedUser) {
   const router = express.Router();
 
@@ -48,7 +52,7 @@ function createAuthRouter(requireAuthenticatedUser) {
     try {
       const username = normalizeUsername(req.body?.username);
       const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      const user = await User.findOne({ username }).select('+passwordHash +sessions');
+      const user = await findUserForLogin(User, username);
       const valid = user && await verifyPassword(password, user.passwordHash);
       if (!valid) return res.status(401).json({ error: 'Invalid username or password.' });
 
@@ -79,4 +83,4 @@ function createAuthRouter(requireAuthenticatedUser) {
   return router;
 }
 
-module.exports = { createAuthRouter };
+module.exports = { createAuthRouter, findUserForLogin };
