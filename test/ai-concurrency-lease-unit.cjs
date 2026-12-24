@@ -35,12 +35,12 @@ async function run() {
   let diagnostic = '';
   try {
     console.error = (message) => { diagnostic = message; };
-    reportAiGuardFailure('lease', { name: 'MongoServerError', code: 13, message: 'private credential and database address' });
+    reportAiGuardFailure('lease', { name: 'MongoServerError', code: 13, message: 'private credential and database address', stack: 'Error: private credential\n    at /private/address/aiConcurrencyLease.js:42:7' });
   } finally {
     console.error = previousError;
   }
-  assert.strictEqual(diagnostic, '[AI_GUARD] lease: MongoServerError, code 13');
-  assert.doesNotMatch(diagnostic, /credential|database address/);
+  assert.strictEqual(diagnostic, '[AI_GUARD] lease: MongoServerError, code 13, at aiConcurrencyLease.js:42:7');
+  assert.doesNotMatch(diagnostic, /credential|database address|private\/address/);
   const clock = { value: Date.parse('2026-12-23T00:00:00.000Z') };
   let sequence = 0;
   const sharedModel = createSharedStateModel(clock);
