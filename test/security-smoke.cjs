@@ -64,9 +64,11 @@ async function run() {
       ...process.env,
       PORT: String(port),
       NODE_ENV: 'test',
+      ATLAS_URI: 'mongodb://127.0.0.1:1/isolated-test',
       ALLOW_SERVER_GEMINI_KEY: 'false',
       ALLOW_EPHEMERAL_AI_LIMITS_FOR_TESTS: 'true',
       ALLOW_EPHEMERAL_AI_LEASES_FOR_TESTS: 'true',
+      ALLOW_EPHEMERAL_AUTH_LIMITS_FOR_TESTS: 'true',
       AI_RATE_LIMIT_PER_MINUTE: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -102,11 +104,24 @@ async function run() {
   assert.match(allowedOrigin.headers['access-control-allow-headers'], /Authorization/i);
   assert.doesNotMatch(allowedOrigin.headers['access-control-allow-headers'], /X-API-Key/i);
 
+  const studyPreflight = await request('OPTIONS', '/study-state/', {
+    Origin: 'https://sarkarisuccess.netlify.app',
+    'Access-Control-Request-Method': 'POST',
+    'Access-Control-Request-Headers': 'Authorization, Content-Type',
+  });
+  assert.strictEqual(studyPreflight.status, 204);
+  assert.match(studyPreflight.headers['access-control-allow-methods'], /POST/);
+
   const unprivilegedDataRequest = await request('GET', '/users');
   assert.ok([401, 503].includes(unprivilegedDataRequest.status));
 
   const unprivilegedModulesRequest = await request('GET', '/modules');
   assert.ok([401, 503].includes(unprivilegedModulesRequest.status));
+
+  const unprivilegedStudyRequest = await request('GET', '/study-state/');
+  assert.ok([401, 503].includes(unprivilegedStudyRequest.status));
+  const unprivilegedStudyWrite = await request('POST', '/study-state/', { 'Content-Type': 'application/json' }, JSON.stringify({ revision: 0, state: { bookmarks: [] } }));
+  assert.ok([401, 503].includes(unprivilegedStudyWrite.status));
 
   const malformedJson = await request('POST', '/auth/register', {
     'Content-Type': 'application/json',

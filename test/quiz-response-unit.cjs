@@ -1,0 +1,10 @@
+const assert = require('assert');
+const { cleanJsonResponse, parseQuizResponse } = require('../lib/quizResponse');
+const sample = { questions: [{ question: 'Keep $x$ and \\frac{a}{b}.', options: ['border', 'other'], answer: 'border', explanation: 'A "quoted" answer.' }] };
+const json = JSON.stringify(sample);
+assert.deepStrictEqual(JSON.parse(cleanJsonResponse(json)), sample);
+assert.deepStrictEqual(parseQuizResponse(`\`\`\`json\n${json}\n\`\`\``), sample);
+assert.throws(() => cleanJsonResponse('{invalid'));
+assert.throws(() => parseQuizResponse(JSON.stringify({ questions: [{ ...sample.questions[0], answer: 'missing' }] })));
+assert.throws(() => parseQuizResponse('{"questions":[]}'));
+console.log('Quiz JSON is preserved and malformed answers fail safely.');

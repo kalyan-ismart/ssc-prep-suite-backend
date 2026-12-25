@@ -9,11 +9,15 @@ const crypto = require('crypto');
 
 const mongoose = require('mongoose');
 const AiRateLimit = require('./models/aiRateLimit.model');
-const { createAiUsageLimiter } = require('./lib/aiUsageLimiter');
 const AiConcurrencyLease = require('./models/aiConcurrencyLease.model');
 const { createAiConcurrencyLeaseManager } = require('./lib/aiConcurrencyLease');
 const { getServerGeminiApiKey } = require('./lib/serverGeminiAccess');
 const { reportAiGuardFailure } = require('./lib/aiGuardDiagnostics');
+const { applyEnvContents } = require('./lib/envFile');
+const { LIST_MODELS_URL, modelUrl, providerHeaders, sendSafeAiError, isUnsupportedSearchError } = require('./lib/geminiRequest');
+const { abortError, abortableDelay, providerSignal, startLeaseHeartbeat } = require('./lib/aiRequestLifecycle');
+const { createRequestLimits, getTrustedProxyHops, limitAuth } = require('./lib/requestLimits');
+const { cleanJsonResponse, parseQuizResponse } = require('./lib/quizResponse');
 
 const dns = require('dns');
 
@@ -49,37 +53,7 @@ function loadEnvFile() {
 
         const content = fs.readFileSync(envPath, 'utf8');
 
-        content.split('\n').forEach(line => {
-
-          const trimmed = line.trim();
-
-          if (trimmed && !trimmed.startsWith('#')) {
-
-            const eqIndex = trimmed.indexOf('=');
-
-            if (eqIndex !== -1) {
-
-              const key = trimmed.substring(0, eqIndex).trim();
-
-              let val = trimmed.substring(eqIndex + 1).trim();
-
-              if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-
-                val = val.slice(1, -1);
-
-              }
-
-              if (val) {
-
-                process.env[key] = val;
-
-              }
-
-            }
-
-          }
-
-        });
+        applyEnvContents(content);
 
         console.log(`📄 Environment configuration loaded from: ${envPath}`);
 
@@ -101,6 +75,7 @@ loadEnvFile();
 
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', getTrustedProxyHops());
 
 const CONTENT_SECURITY_POLICY = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' https://cdn.tailwindcss.com https://cdn.jsdelivr.net; script-src-attr 'none'; style-src 'self' https://fonts.googleapis.com https://cdn.jsdelivr.net; style-src-attr 'none'; font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data: https:; connect-src 'self' https://ssc-prep-suite-backend-123.onrender.com; media-src 'self' data: https:; worker-src 'self' blob:; upgrade-insecure-requests";
 app.use((req, res, next) => {
@@ -120,8 +95,8 @@ const MAX_AI_INPUT_CHARS = Number.parseInt(process.env.AI_MAX_INPUT_CHARS || '12
 const MAX_CHAT_HISTORY_MESSAGES = 12;
 const FLOW_TYPES = new Set(['generic', 'questions', 'explain', 'summarize']);
 const CHAT_TYPES = new Set(['tutor', 'buddy', 'debate', 'interview']);
-const sharedAiUsageLimiter = createAiUsageLimiter({
-  RateLimitModel: AiRateLimit,
+const requestLimits = createRequestLimits({
+  Model: AiRateLimit,
   isDatabaseReady: () => mongoose.connection.readyState === 1,
 });
 const sharedAiConcurrency = createAiConcurrencyLeaseManager({
@@ -133,10 +108,9 @@ async function applyAiRateLimit(req, res, next, apiKey) {
 
   let quota;
   try {
-    quota = await sharedAiUsageLimiter.consume({
+    quota = await requestLimits.consumeAi({
       ip: req.ip || req.socket.remoteAddress || 'unknown',
-      // Quotas are per authenticated account, never per provider credential.
-      apiKey: `user:${req.auth.userId}`,
+      userId: req.auth.userId,
     });
   } catch (error) {
     reportAiGuardFailure('quota-gateway', error);
@@ -160,16 +134,27 @@ async function applyAiRateLimit(req, res, next, apiKey) {
     return res.status(503).json({ error: 'AI service is busy. Please try again shortly.' });
   }
 
+  const controller = new AbortController();
+  const stopHeartbeat = startLeaseHeartbeat({ manager: sharedAiConcurrency, lease: concurrency.lease,
+    onLost: () => controller.abort() });
   let completed = false;
   const release = () => {
     if (!completed) {
       completed = true;
+      stopHeartbeat();
+      controller.abort();
       sharedAiConcurrency.release(concurrency.lease).catch(() => {});
     }
   };
   res.once('finish', release);
   res.once('close', release);
+  if (res.destroyed || controller.signal.aborted) {
+    release();
+    if (!res.destroyed && !res.headersSent) return res.status(503).json({ error: 'AI service is temporarily unavailable.' });
+    return;
+  }
   req.geminiApiKey = apiKey;
+  req.aiAbortSignal = controller.signal;
   return next();
 }
 
@@ -184,6 +169,7 @@ function ensureStringWithinLimit(value, fieldName) {
   if (value.length > MAX_AI_INPUT_CHARS) {
     const error = new Error(`${fieldName} is too long.`);
     error.status = 413;
+    error.expose = true;
     throw error;
   }
   return value;
@@ -193,6 +179,7 @@ function validateChatHistory(history) {
   if (!Array.isArray(history) || history.length === 0 || history.length > MAX_CHAT_HISTORY_MESSAGES) {
     const error = new Error('Chat history must contain between 1 and 12 messages.');
     error.status = 400;
+    error.expose = true;
     throw error;
   }
 
@@ -230,7 +217,8 @@ async function connectWithRetry(attempt = 1) {
 
       const delay = MONGO_RETRY_BASE_MS * Math.pow(2, attempt - 1);
 
-      console.warn(`⚠️ MongoDB connection attempt ${attempt}/${MONGO_MAX_RETRIES} failed: ${err.message}`);
+      console.warn(`⚠️ MongoDB connection attempt ${attempt}/${MONGO_MAX_RETRIES} failed.`);
+      reportAiGuardFailure('database-connect', err);
 
       console.warn(`🔄 Retrying in ${delay / 1000}s...`);
 
@@ -240,7 +228,8 @@ async function connectWithRetry(attempt = 1) {
 
     }
 
-    console.error(`❌ MongoDB connection failed after ${MONGO_MAX_RETRIES} attempts: ${err.message}`);
+    console.error(`❌ MongoDB connection failed after ${MONGO_MAX_RETRIES} attempts.`);
+    reportAiGuardFailure('database-connect', err);
 
     console.warn('💡 Tip: Ensure MongoDB service is running or set ATLAS_URI in .env');
 
@@ -264,7 +253,7 @@ mongoose.connection.on('disconnected', () => {
 
 mongoose.connection.on('error', (err) => {
 
-  console.error('❌ MongoDB connection error:', err.message);
+  reportAiGuardFailure('database-connection', err);
 
 });
 
@@ -320,7 +309,10 @@ app.use(cors({
 
 }));
 
-app.use(express.json({ limit: '256kb' }));
+app.use('/auth', limitAuth(requestLimits, 'ip'));
+const standardJson = express.json({ limit: '256kb' });
+app.use((req, res, next) => req.path === '/study-state' || req.path.startsWith('/study-state/')
+  ? next() : standardJson(req, res, next));
 
 
 
@@ -447,7 +439,8 @@ function requireModuleAccess(req, res, next) {
   return requireAuthenticatedUser(req, res, next);
 }
 
-app.use('/auth', createAuthRouter(requireAuthenticatedUser));
+app.use('/auth', limitAuth(requestLimits, 'account'), createAuthRouter(requireAuthenticatedUser));
+app.use('/study-state', requireAuthenticatedUser, express.json({ limit: '5mb' }), require('./routes/studyState').createStudyStateRouter());
 app.use('/modules', requireModuleAccess, createModulesRouter());
 
 app.use('/users', requireAdminApiKey, usersRouter);
@@ -658,7 +651,7 @@ const rateLimitedModelsCache = new Map(); // model -> timestamp
 
 // Dynamically fetch supported models for the user's API Key via Google's ModelService.ListModels
 
-async function fetchAvailableModels(apiKey) {
+async function fetchAvailableModels(apiKey, signal) {
 
   if (userAvailableModelsCache.has(apiKey)) {
 
@@ -674,9 +667,7 @@ async function fetchAvailableModels(apiKey) {
 
   try {
 
-    const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`;
-
-    const res = await fetch(listUrl);
+    const res = await fetch(LIST_MODELS_URL, { headers: providerHeaders(apiKey), signal: providerSignal(signal, 10000) });
 
     if (res.ok) {
 
@@ -711,6 +702,8 @@ async function fetchAvailableModels(apiKey) {
 
   } catch (e) {
 
+    if (signal?.aborted) throw abortError();
+
     console.warn('⚠️ Could not query ListModels API, using default model candidates.');
 
   }
@@ -727,7 +720,7 @@ async function fetchAvailableModels(apiKey) {
 
 // Helper function to call Google Gemini REST API directly with automatic model fallback
 
-async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = false, enableSearch = true) {
+async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = false, enableSearch = true, signal) {
 
   const effectiveKey = apiKey;
 
@@ -743,7 +736,8 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
 
 
 
-  const discoveredModels = await fetchAvailableModels(effectiveKey);
+  if (signal?.aborted) throw abortError();
+  const discoveredModels = await fetchAvailableModels(effectiveKey, signal);
 
 
   // Exclude models rate-limited in the last 2 minutes to decrease loading time
@@ -778,9 +772,11 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
 
   for (const model of modelsToTry) {
 
+    if (signal?.aborted) throw abortError();
+
     try {
 
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${effectiveKey}`;
+      const url = modelUrl(model);
 
 
 
@@ -810,7 +806,7 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
 
         payload.systemInstruction = {
 
-          parts: [{ text: systemInstruction }]
+          parts: [{ text: isJson ? 'Return valid JSON that follows the requested schema.' : systemInstruction }]
 
         };
 
@@ -834,12 +830,6 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
 
       // Abort controller for fetch timeout (60 seconds)
 
-      const controller = new AbortController();
-
-      const fetchTimeout = setTimeout(() => controller.abort(), 60000);
-
-
-
       let response;
 
       try {
@@ -848,19 +838,18 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
 
           method: 'POST',
 
-          headers: { 'Content-Type': 'application/json' },
+          headers: providerHeaders(effectiveKey, true),
 
           body: JSON.stringify(payload),
 
-          signal: controller.signal
+          signal: providerSignal(signal, 60000)
 
         });
 
       } catch (fetchErr) {
 
-        clearTimeout(fetchTimeout);
-
-        if (fetchErr.name === 'AbortError') {
+        if (signal?.aborted) throw abortError();
+        if (fetchErr.name === 'AbortError' || fetchErr.name === 'TimeoutError') {
 
           const timeoutErr = new Error(`Gemini API request timed out for model "${model}"`);
 
@@ -876,19 +865,16 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
 
       }
 
-      clearTimeout(fetchTimeout);
-
-
-
       // If Google Search tool is unsupported by a specific fallback model, retry without tools
 
-      if (!response.ok && payload.tools) {
+      let unsupportedSearch = false;
+      if (!response.ok && payload.tools && [400, 422].includes(response.status)) {
+        const details = await response.clone().json().catch(() => ({}));
+        unsupportedSearch = isUnsupportedSearchError(response.status, details?.error?.message);
+      }
+      if (unsupportedSearch) {
 
         delete payload.tools;
-
-        const retryController = new AbortController();
-
-        const retryTimeout = setTimeout(() => retryController.abort(), 60000);
 
         try {
 
@@ -896,19 +882,18 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
 
             method: 'POST',
 
-            headers: { 'Content-Type': 'application/json' },
+            headers: providerHeaders(effectiveKey, true),
 
             body: JSON.stringify(payload),
 
-            signal: retryController.signal
+            signal: providerSignal(signal, 60000)
 
           });
 
         } catch (fetchErr) {
 
-          clearTimeout(retryTimeout);
-
-          if (fetchErr.name === 'AbortError') {
+          if (signal?.aborted) throw abortError();
+          if (fetchErr.name === 'AbortError' || fetchErr.name === 'TimeoutError') {
 
             const timeoutErr = new Error(`Gemini API retry timed out for model "${model}"`);
 
@@ -923,8 +908,6 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
           throw fetchErr;
 
         }
-
-        clearTimeout(retryTimeout);
 
       }
 
@@ -945,32 +928,40 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
         if (isOverloaded) {
           const MAX_503_RETRIES = 2;
           let retrySuccess = false;
+          let retryFailure = null;
           for (let attempt = 1; attempt <= MAX_503_RETRIES; attempt++) {
             const backoffMs = 2000 * Math.pow(2, attempt - 1); // 2s, 4s
             console.warn(`⚠️ Model "${model}" overloaded (503). Retry ${attempt}/${MAX_503_RETRIES} after ${backoffMs / 1000}s...`);
-            await new Promise(r => setTimeout(r, backoffMs));
-            const retryCtrl = new AbortController();
-            const retryTO = setTimeout(() => retryCtrl.abort(), 60000);
+            await abortableDelay(backoffMs, signal);
             try {
               const retryRes = await fetch(url, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: providerHeaders(effectiveKey, true),
                 body: JSON.stringify(payload),
-                signal: retryCtrl.signal
+                signal: providerSignal(signal, 60000)
               });
-              clearTimeout(retryTO);
               if (retryRes.ok) {
                 response = retryRes;
                 retrySuccess = true;
                 console.log(`✅ Model "${model}" recovered after ${attempt} 503 retries`);
                 break;
               }
+              if (retryRes.status !== 503) {
+                retryFailure = new Error('Provider retry failed.');
+                retryFailure.status = retryRes.status;
+                break;
+              }
             } catch (retryErr) {
-              clearTimeout(retryTO);
+              if (signal?.aborted) throw abortError();
               // continue to next retry attempt
             }
           }
           if (!retrySuccess) {
+            if (retryFailure) {
+              if (retryFailure.status === 429) rateLimitedModelsCache.set(model, Date.now());
+              if ([404, 429].includes(retryFailure.status)) { lastError = retryFailure; continue; }
+              throw retryFailure;
+            }
             console.warn(`⚠️ Model "${model}" still overloaded after retries. Trying next candidate...`);
             rateLimitedModelsCache.set(model, Date.now());
             lastError = new Error(msg);
@@ -1015,6 +1006,8 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
       cachedWorkingModel = model;
 
       let clean = candidateText.trim();
+
+      if (isJson) return cleanJsonResponse(clean);
 
 
 
@@ -1166,7 +1159,9 @@ app.post('/api/flow/:type', async (req, res) => {
 
     const bypassCache = req.body.bypassCache !== undefined ? req.body.bypassCache : true;
 
-    const cacheKey = `${type}:${JSON.stringify(req.body)}`;
+    // Cached results can contain private prompts or conversations. Never share
+    // them between authenticated accounts, even when request bodies match.
+    const cacheKey = require('./lib/aiCacheKey').aiCacheKey(req.auth.userId, type, req.body);
 
     if (!bypassCache) {
 
@@ -1196,7 +1191,7 @@ app.post('/api/flow/:type', async (req, res) => {
 
       const isJson = mode === 'json';
 
-      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, isJson, enableSearch);
+      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, isJson, enableSearch, req.aiAbortSignal);
 
       responseData = { result: text };
 
@@ -1234,9 +1229,9 @@ Return a JSON object matching this schema:
 
 }`;
 
-      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, true, enableSearch);
+      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, true, enableSearch, req.aiAbortSignal);
 
-      try { responseData = JSON.parse(text); } catch(e) { responseData = { questions: [] }; }
+      responseData = parseQuizResponse(text);
 
     } else if (type === 'explain') {
 
@@ -1244,7 +1239,7 @@ Return a JSON object matching this schema:
 
       const prompt = `Explain the concept "${concept}" in deep detail for an SSC CGL candidate. Include definitions, key formulas, shortcuts, and examples. Output in clean HTML.`;
 
-      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, false, enableSearch);
+      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, false, enableSearch, req.aiAbortSignal);
 
       responseData = { explanation: text };
 
@@ -1254,7 +1249,7 @@ Return a JSON object matching this schema:
 
       const prompt = `Summarize the following document into key bullet points and high-yield notes for SSC CGL revision:\n\n${textInput}\n\nOutput in clean HTML.`;
 
-      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, false, enableSearch);
+      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, false, enableSearch, req.aiAbortSignal);
 
       responseData = { summary: text };
 
@@ -1262,7 +1257,7 @@ Return a JSON object matching this schema:
 
       const prompt = req.body.prompt || JSON.stringify(req.body);
 
-      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, false, enableSearch);
+      const text = await callGeminiAPI(apiKey, prompt, SYSTEM_INSTRUCTION, false, enableSearch, req.aiAbortSignal);
 
       responseData = { result: text };
 
@@ -1280,15 +1275,7 @@ Return a JSON object matching this schema:
 
   } catch (err) {
 
-    const statusCode = err.status || 500;
-
-    console.error(`\n❌ [SERVER ERROR] POST /api/flow/${req.params.type} (Status ${statusCode})`);
-
-    console.error(`ErrorMessage: ${err.message}`);
-
-    if (err.stack) console.error(`Stack:\n${err.stack}\n`);
-
-    res.status(statusCode).json({ error: err.message });
+    sendSafeAiError(res, err);
 
   }
 
@@ -1335,21 +1322,13 @@ app.post('/api/chat/:type', async (req, res) => {
 
 
 
-    const text = await callGeminiAPI(apiKey, prompt, sysInstruction, false, true);
+    const text = await callGeminiAPI(apiKey, prompt, sysInstruction, false, true, req.aiAbortSignal);
 
     res.send(text);
 
   } catch (err) {
 
-    const statusCode = err.status || 500;
-
-    console.error(`\n❌ [SERVER ERROR] POST /api/chat/${req.params.type} (Status ${statusCode})`);
-
-    console.error(`ErrorMessage: ${err.message}`);
-
-    if (err.stack) console.error(`Stack:\n${err.stack}\n`);
-
-    res.status(statusCode).json({ error: err.message });
+    sendSafeAiError(res, err);
 
   }
 
@@ -1374,9 +1353,9 @@ app.use((error, req, res, next) => {
   const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 500
     ? error.status
     : 500;
-  console.error(`Request failed (${status}):`, error?.message || 'unknown error');
+  reportAiGuardFailure('request', error);
   return res.status(status).json({
-    error: status >= 500 ? 'Request failed.' : (error?.message || 'Invalid request.'),
+    error: status >= 500 ? 'Request failed.' : 'Invalid request.',
   });
 });
 
@@ -1408,15 +1387,12 @@ app.get('/{*splat}', (req, res) => {
 
 
 
-// Global Process Error Handlers to log crashes to terminal (NEVER crash the process)
+// An unhandled failure can leave process state inconsistent; let the host restart it.
 
 process.on('uncaughtException', (err) => {
 
-  console.error('\n🔥 [CRITICAL UNCAUGHT EXCEPTION]:', err.message);
-
-  console.error(err.stack);
-
-  // Don't exit — keep the server running
+  reportAiGuardFailure('uncaught', err);
+  process.exit(1);
 
 });
 
@@ -1424,9 +1400,8 @@ process.on('uncaughtException', (err) => {
 
 process.on('unhandledRejection', (reason, promise) => {
 
-  console.error('\n🔥 [UNHANDLED PROMISE REJECTION]:', reason);
-
-  // Don't exit — keep the server running
+  reportAiGuardFailure('unhandled-rejection', reason);
+  process.exit(1);
 
 });
 

@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node test/auth-unit.cjs && node test/server-gemini-access-unit.cjs && node test/ai-usage-limiter-unit.cjs && node test/ai-concurrency-lease-unit.cjs && node test/security-smoke.cjs",
+    "test": "node test/auth-unit.cjs && node test/ai-cache-key-unit.cjs && node test/env-file-unit.cjs && node test/gemini-request-unit.cjs && node test/quiz-response-unit.cjs && node test/server-gemini-access-unit.cjs && node test/ai-usage-limiter-unit.cjs && node test/request-limits-unit.cjs && node test/ai-concurrency-lease-unit.cjs && node test/study-state-unit.cjs && node test/security-smoke.cjs",
     "start": "node server.js"
   },
   "keywords": [],

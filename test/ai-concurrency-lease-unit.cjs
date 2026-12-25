@@ -2,6 +2,7 @@ const assert = require('assert');
 const { createAiConcurrencyLeaseManager, STATE_ID } = require('../lib/aiConcurrencyLease');
 const RealLeaseModel = require('../models/aiConcurrencyLease.model');
 const { reportAiGuardFailure } = require('../lib/aiGuardDiagnostics');
+const { abortableDelay, providerSignal, startLeaseHeartbeat } = require('../lib/aiRequestLifecycle');
 
 function createSharedStateModel(clock) {
   const state = { leases: [] };
@@ -16,7 +17,13 @@ function createSharedStateModel(clock) {
       if (update.$pull?.leases?.id) {
         state.leases = state.leases.filter((lease) => lease.id !== update.$pull.leases.id);
       }
-      return { acknowledged: true };
+      if (query.leases?.$elemMatch) {
+        const lease = state.leases.find((item) => item.id === query.leases.$elemMatch.id && item.expiresAt > query.leases.$elemMatch.expiresAt.$gt);
+        if (!lease) return { acknowledged: true, matchedCount: 0 };
+        lease.expiresAt = update.$set['leases.$.expiresAt'];
+        return { acknowledged: true, matchedCount: 1 };
+      }
+      return { acknowledged: true, matchedCount: 1 };
     },
     async findOneAndUpdate(query, pipeline) {
       assert.strictEqual(query._id, STATE_ID);
@@ -63,6 +70,14 @@ async function run() {
 
   clock.value += 3000;
   assert.strictEqual((await firstServer.acquire()).allowed, true, 'expired abandoned leases must not hold capacity');
+  const renewedLease = sharedModel.state.leases.at(-1);
+  clock.value += 1000;
+  const renewed = await firstServer.renew(renewedLease);
+  assert.ok(renewed);
+  clock.value += 1200;
+  assert.strictEqual((await secondServer.acquire()).allowed, false, 'renewal keeps a running request inside the shared limit');
+  clock.value += 1000;
+  assert.strictEqual(await firstServer.renew(renewed), null, 'an expired lease cannot be resurrected');
 
   // Exercise Mongoose's real query construction: mocks alone do not enforce
   // its update-pipeline opt-in. No database connection is required.
@@ -78,6 +93,19 @@ async function run() {
     isDatabaseReady: () => true,
   });
   assert.strictEqual((await mongooseCompatible.acquire()).allowed, true, 'lease claim must be accepted by the installed Mongoose version');
+  const originalUpdate = RealLeaseModel.collection.updateOne;
+  let actualRenewal;
+  RealLeaseModel.collection.updateOne = async (filter, update) => {
+    actualRenewal = { filter, update };
+    return { acknowledged: true, matchedCount: 1 };
+  };
+  try {
+    const realQueryManager = createAiConcurrencyLeaseManager({ StateModel: RealLeaseModel,
+      isDatabaseReady: () => true, now: () => clock.value });
+    assert.ok(await realQueryManager.renew({ id: 'mongoose-test' }));
+    assert.strictEqual(actualRenewal.filter.leases.$elemMatch.id, 'mongoose-test');
+    assert.ok(actualRenewal.update.$set['leases.$.expiresAt'] instanceof Date);
+  } finally { RealLeaseModel.collection.updateOne = originalUpdate; }
 
   const failClosed = createAiConcurrencyLeaseManager({
     StateModel: sharedModel,
@@ -97,6 +125,47 @@ async function run() {
   assert.strictEqual((await testFallback.acquire()).allowed, false);
   await testFallback.release(testLease.lease);
   assert.strictEqual((await testFallback.acquire()).allowed, true);
+
+  let tick = 0, nextTimer = 0, lost = 0;
+  const timers = new Map();
+  const schedule = (fn, delay) => { const id = ++nextTimer; timers.set(id, { at: tick + delay, fn }); return id; };
+  const cancel = (id) => timers.delete(id);
+  async function advance(to) {
+    while (true) {
+      const due = [...timers.entries()].filter(([, task]) => task.at <= to).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]); tick = due[1].at; await due[1].fn();
+    }
+    tick = to;
+  }
+  let renewals = 0;
+  const stop = startLeaseHeartbeat({ manager: { leaseMs: 3000, renew: async () => ({ id: 'x', expiresAt: new Date(tick + 3000) }) },
+    lease: { id: 'x', expiresAt: new Date(3000) }, onLost: () => { lost += 1; }, now: () => tick,
+    schedule: (fn, delay) => schedule(async () => { renewals += 1; await fn(); }, delay), cancel });
+  await advance(3500);
+  assert.ok(renewals >= 3);
+  assert.strictEqual(lost, 0);
+  stop();
+  assert.strictEqual(timers.size, 0);
+
+  tick = 0; timers.clear();
+  startLeaseHeartbeat({ manager: { leaseMs: 3000, renew: async () => null },
+    lease: { id: 'x', expiresAt: new Date(3000) }, onLost: () => { lost += 1; }, now: () => tick, schedule, cancel });
+  await advance(1000);
+  assert.strictEqual(lost, 1, 'failed renewal stops the in-flight request');
+  tick = 0; timers.clear();
+  startLeaseHeartbeat({ manager: { leaseMs: 3000, renew: () => new Promise(() => {}) },
+    lease: { id: 'x', expiresAt: new Date(3000) }, onLost: () => { lost += 1; }, now: () => tick, schedule, cancel });
+  const renewalTask = [...timers.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+  timers.delete(renewalTask[0]); tick = renewalTask[1].at; renewalTask[1].fn();
+  await advance(2400);
+  assert.strictEqual(lost, 2, 'watchdog stops the request even when renewal hangs');
+  const controller = new AbortController();
+  const combined = providerSignal(controller.signal, 5000);
+  const waiting = abortableDelay(5000, controller.signal);
+  controller.abort();
+  assert.ok(combined.aborted);
+  await assert.rejects(waiting, (error) => error.name === 'AbortError');
 
   console.log('Shared atomic AI concurrency leases and fail-closed behavior verified.');
 }
