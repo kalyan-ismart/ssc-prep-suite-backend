@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { LIST_MODELS_URL, modelUrl, providerHeaders, sendSafeAiError, isUnsupportedSearchError } = require('../lib/geminiRequest');
+const { LIST_MODELS_URL, modelUrl, providerHeaders, sendSafeAiError, isUnsupportedSearchError, chatSearchEnabled } = require('../lib/geminiRequest');
 const dummyKey = 'dummy-secret-for-test';
 assert.ok(!LIST_MODELS_URL.includes(dummyKey));
 assert.ok(!modelUrl('model/test').includes(dummyKey));
@@ -10,6 +10,9 @@ assert.ok(isUnsupportedSearchError(400, 'Google Search tool is not supported for
 assert.ok(!isUnsupportedSearchError(429, 'Google Search quota exceeded'));
 assert.ok(!isUnsupportedSearchError(503, 'Tool is temporarily unavailable'));
 assert.ok(!isUnsupportedSearchError(400, 'Invalid unrelated prompt'));
+assert.strictEqual(chatSearchEnabled({ enableSearch: false }), false);
+assert.strictEqual(chatSearchEnabled({ enableSearch: true }), true);
+assert.strictEqual(chatSearchEnabled({}), true, 'Older clients retain their existing search behavior');
 let result;
 const res = { status(value) { result = { status: value }; return this; }, json(body) { result.body = body; } };
 const original = console.error;

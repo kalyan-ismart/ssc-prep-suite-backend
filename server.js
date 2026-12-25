@@ -14,7 +14,7 @@ const { createAiConcurrencyLeaseManager } = require('./lib/aiConcurrencyLease');
 const { getServerGeminiApiKey } = require('./lib/serverGeminiAccess');
 const { reportAiGuardFailure } = require('./lib/aiGuardDiagnostics');
 const { applyEnvContents } = require('./lib/envFile');
-const { LIST_MODELS_URL, modelUrl, providerHeaders, sendSafeAiError, isUnsupportedSearchError } = require('./lib/geminiRequest');
+const { LIST_MODELS_URL, modelUrl, providerHeaders, sendSafeAiError, isUnsupportedSearchError, chatSearchEnabled } = require('./lib/geminiRequest');
 const { abortError, abortableDelay, providerSignal, startLeaseHeartbeat } = require('./lib/aiRequestLifecycle');
 const { createRequestLimits, getTrustedProxyHops, limitAuth } = require('./lib/requestLimits');
 const { cleanJsonResponse, parseQuizResponse } = require('./lib/quizResponse');
@@ -1314,7 +1314,9 @@ app.post('/api/chat/:type', async (req, res) => {
 
 
 
-    const sysInstruction = systemPrompts[type] || 'You are an AI assistant for SSC CGL preparation. Provide responses using simple markdown text, bold headings, and bullet points without custom colored boxes or HTML containers.';
+    const useSearch = chatSearchEnabled(req.body);
+    const sysInstruction = (systemPrompts[type] || 'You are an AI assistant for SSC CGL preparation. Provide responses using simple markdown text, bold headings, and bullet points without custom colored boxes or HTML containers.') +
+      (useSearch ? '' : ' Live web search is not enabled. Do not imply you verified current events; recommend checking current sources for time-sensitive facts.');
 
     const conversation = history.map(h => `${h.role === 'user' ? 'Student' : 'Assistant'}: ${h.content?.[0]?.text || ''}`).join('\n');
 
@@ -1322,7 +1324,7 @@ app.post('/api/chat/:type', async (req, res) => {
 
 
 
-    const text = await callGeminiAPI(apiKey, prompt, sysInstruction, false, true, req.aiAbortSignal);
+    const text = await callGeminiAPI(apiKey, prompt, sysInstruction, false, useSearch, req.aiAbortSignal);
 
     res.send(text);
 
