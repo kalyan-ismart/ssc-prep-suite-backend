@@ -15,12 +15,13 @@ const res = { status(value) { result = { status: value }; return this; }, json(b
 const original = console.error;
 let diagnostic = '';
 try {
-  console.error = (message) => { diagnostic = message; };
+  console.error = (message) => { diagnostic += `${message}\n`; };
   sendSafeAiError(res, Object.assign(new Error(`provider error containing ${dummyKey}`), { status: 400 }));
 } finally { console.error = original; }
 assert.strictEqual(result.status, 503);
 assert.ok(!JSON.stringify(result).includes(dummyKey));
 assert.ok(!diagnostic.includes(dummyKey));
+assert.match(diagnostic, /\[AI_PROVIDER\] status=400/);
 sendSafeAiError(res, Object.assign(new Error('Input is too long.'), { status: 413, expose: true }));
 assert.deepStrictEqual(result, { status: 413, body: { error: 'Input is too long.' } });
 console.log('Gemini credentials stay in headers and provider errors are redacted.');

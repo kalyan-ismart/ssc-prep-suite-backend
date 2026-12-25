@@ -973,7 +973,7 @@ async function callGeminiAPI(apiKey, prompt, systemInstruction = '', isJson = fa
         // After potential 503 retry recovery, re-check if response is now ok
         if (!response.ok) {
           if (isNotFound || isQuotaExceeded) {
-            console.warn(`⚠️ Model "${model}" unavailable (${isQuotaExceeded ? 'Quota Limit 429' : 'Model 404'}). Trying next candidate...`);
+            console.warn(`⚠️ Model "${model}" unavailable (${isQuotaExceeded ? 'quota' : 'model'}, HTTP ${response.status}). Trying next candidate...`);
             lastError = new Error(msg);
             lastError.status = response.status;
             continue;
